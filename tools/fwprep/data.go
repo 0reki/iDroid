@@ -43,9 +43,10 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	localtime := filepath.Join(v, "db/timezone/localtime")
-	os.Remove(localtime)
-	if err := os.Symlink("/usr/share/zoneinfo/UTC", localtime); err != nil {
-		return err
+	if _, err := os.Lstat(localtime); os.IsNotExist(err) {
+		if err := os.Symlink("/usr/share/zoneinfo/UTC", localtime); err != nil {
+			return err
+		}
 	}
 
 	if err := makeDisk(root, ikernel); err != nil {

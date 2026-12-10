@@ -3,6 +3,8 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -33,7 +35,38 @@ final class GuestFiles {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         if (copy(c, "assets/daemons/", new File(root, "usr/libexec")) > 0) daemonJobs(c, root);
         shallowFramebuffer(root);
+        syncTimezone(root);
         registry(c, root);
+    }
+
+    /**
+     * Mirror Android's current IANA timezone into iOS's /private/var/db/timezone/localtime
+     * when the matching zoneinfo file exists in the firmware root.
+     */
+    private static void syncTimezone(File root) {
+        String tz = java.util.TimeZone.getDefault().getID();
+        if (tz == null || tz.isEmpty() || tz.startsWith("/") || tz.contains("..")) return;
+        File zone = new File(root, "usr/share/zoneinfo.default/" + tz);
+        if (!zone.isFile()) zone = new File(root, "usr/share/zoneinfo/" + tz);
+        if (!zone.isFile()) return;
+        String target = "/var/db/timezone/zoneinfo/" + tz;
+        File link = new File(root, "private/var/db/timezone/localtime");
+        try {
+            if (target.equals(Os.readlink(link.getPath()))) return;
+        } catch (ErrnoException ignored) {
+            // missing or not a symlink: replace below
+        }
+        File dir = link.getParentFile();
+        if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return;
+        File fresh = new File(link.getPath() + ".new");
+        fresh.delete();
+        try {
+            Os.symlink(target, fresh.getPath());
+            if (!fresh.renameTo(link)) fresh.delete();
+        } catch (ErrnoException e) {
+            fresh.delete();
+            Log.w(TAG, "cannot sync timezone " + tz, e);
+        }
     }
 
     /**

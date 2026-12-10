@@ -670,7 +670,23 @@ class Host {
       return static_cast<size_t>(h);
     }
   };
-  static constexpr size_t kSizeCacheGenMax = 8192;
+  static constexpr size_t kSizeCacheGenMax = 16384;
+
+  static SizeDescKey make_size_desc_key(const uint8_t* desc_bytes) {
+    SizeDescKey key;
+    memcpy(key.data(), desc_bytes, key.size());
+    // Mask CPU cache mode (bits 0..3) and hazard tracking mode (bits 8..9) in options;
+    // keep storage mode (bits 4..7) and any upper bits verbatim.
+    uint32_t opts = 0;
+    memcpy(&opts, key.data() + offsetof(RgfxTextureDescriptor, options), sizeof opts);
+    opts &= ~0x30Fu;
+    memcpy(key.data() + offsetof(RgfxTextureDescriptor, options), &opts, sizeof opts);
+    // swizzle is not read by HEAP_TEXTURE_SIZE_AND_ALIGN; reserved_2c is padding.
+    uint32_t zero = 0;
+    memcpy(key.data() + offsetof(RgfxTextureDescriptor, swizzle), &zero, sizeof zero);
+    memcpy(key.data() + offsetof(RgfxTextureDescriptor, reserved_2c), &zero, sizeof zero);
+    return key;
+  }
 
   bool lookup_size_cache(const SizeDescKey& key, RgfxSizeAndAlign* out_val) {
     std::lock_guard<std::mutex> hold(size_cache_lock_);
@@ -773,7 +789,7 @@ class Host {
     // register write too.
     std::lock_guard<std::mutex> hold(h->irq_lock_);
     h->raised_++;
-    h->irq_changed_.notify_all();
+    h->irq_changed_.notify_one();
   }
 
   // The framebuffer driver's interrupt service: the control ring's answers taken and handed to
@@ -811,7 +827,7 @@ class Host {
           if (it != waiters_.end() && it->second.type == h.type) {
             it->second.reply = std::move(bytes);
             it->second.done = true;
-            changed_.notify_all();
+            waiters_changed_.notify_all();
           }
         }
         arm_control();
@@ -918,7 +934,7 @@ class Host {
     std::unique_lock<std::mutex> hold(lock_);
     int32_t r = kIOReturnSuccess;
     while (!waiters_[seqno].done) {
-      changed_.wait_for(hold, std::chrono::milliseconds(200));
+      waiters_changed_.wait_for(hold, std::chrono::milliseconds(200));
       if (waiters_[seqno].done) break;
       hold.unlock();  // (the caller's question may post)
       const bool is_gone = gone();
@@ -1032,6 +1048,7 @@ class Host {
         c->closed = true;
         closer = true;
         changed_.notify_all();
+        waiters_changed_.notify_all();
         // Its calls in flight leave first: each sees the close at its next look.
         changed_.wait(hold, [&] { return c->calls == 0; });
       }
@@ -1151,13 +1168,17 @@ class Host {
       c.calls++;
     }
     const auto began = std::chrono::steady_clock::now();
-    int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out);
+    uint32_t submit_type = 0;
+    int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out, &submit_type);
     const uint64_t took =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
     std::lock_guard<std::mutex> hold(lock_);
     c.calls--;
-    changed_.notify_all();
-    if (g_verbose) note_call(c, rq.op, rq.selector, took);
+    if (c.closed && c.calls == 0) changed_.notify_all();
+    if (g_verbose) {
+      if (submit_type) c.submits_noted[submit_type]++;
+      note_call(c, rq.op, rq.selector, took);
+    }
     return r;
   }
 
@@ -1188,7 +1209,7 @@ class Host {
   }
 
   int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
-                   gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+                   gpulink::Reply& rp, std::vector<uint8_t>& struct_out, uint32_t* submit_type_out = nullptr) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -1422,8 +1443,7 @@ class Host {
             if (!in_blocks(c, spans[i].offset, spans[i].length)) return kIOReturnBadArgument;
         }
         if (type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN && size == sizeof(RgfxHeapTextureSizeAndAlign)) {
-          SizeDescKey key;
-          memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
+          SizeDescKey key = make_size_desc_key(struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc));
           RgfxSizeAndAlign cached = {};
           if (lookup_size_cache(key, &cached)) {
             cached.header.seqno = 0;
@@ -1456,11 +1476,7 @@ class Host {
                  (type == RGFX_CMD_LIBRARY_FROM_REGION && last_library_chunk(struct_in, size)))
           reply_type = RGFX_EVT_COMPLETE;
         if (g_trace) note_texture(struct_in, size);
-        if (g_verbose) {
-          // For the client's `calls:` line: which messages still come one a call.
-          std::lock_guard<std::mutex> hold(lock_);
-          c.submits_noted[type]++;
-        }
+        if (submit_type_out) *submit_type_out = type;
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
         int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
@@ -1484,8 +1500,7 @@ class Host {
           memcpy(&ans, reply.data(), sizeof(ans));
           if (ans.header.type == RGFX_EVT_SIZE_AND_ALIGN && ans.status == RGFX_STATUS_OK) {
             ans.header.seqno = 0;
-            SizeDescKey key;
-            memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
+            SizeDescKey key = make_size_desc_key(struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc));
             store_size_cache(key, ans);
           }
         }
@@ -2700,6 +2715,7 @@ class Host {
 
   std::mutex lock_;  // all below, and every Client
   std::condition_variable changed_;
+  std::condition_variable waiters_changed_;
   std::map<uint64_t, Waiter> waiters_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
