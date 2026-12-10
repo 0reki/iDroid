@@ -75,7 +75,7 @@ public final class MainActivity extends Activity {
         try {
             if (Settings.Secure.putInt(getContentResolver(), SECURE_DISABLE_GESTURES, 1))
                 gestureLockActive = true;
-        } catch (SecurityException | RuntimeException ignored) { }
+        } catch (RuntimeException ignored) { }
     }
 
     private void releaseGestureLock() {
@@ -83,7 +83,7 @@ public final class MainActivity extends Activity {
         gestureLockActive = false;
         try {
             Settings.Secure.putInt(getContentResolver(), SECURE_DISABLE_GESTURES, 0);
-        } catch (SecurityException | RuntimeException ignored) { }
+        } catch (RuntimeException ignored) { }
     }
 
     private void vibrateBrief(long ms) {
