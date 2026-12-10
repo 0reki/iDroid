@@ -2,12 +2,24 @@
 
 package dev.idroid.panel;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.Settings;
 import android.view.KeyEvent;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.Toast;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -18,10 +30,87 @@ import android.window.OnBackInvokedDispatcher;
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
 public final class MainActivity extends Activity {
+    private static final String PREFS = "idroid_prefs";
+    private static final String PREF_GESTURE_LOCK = "gesture_lock";
+    private static final String SECURE_DISABLE_GESTURES = "disable_gestures";
+    private static final long VOL_TRIPLE_GAP_MS = 380;
+
     private PanelLink link;
     private AudioLink sound;
     private PanelView panel;
     private HomeReady homeReady;
+
+    // Exclusive full-screen gesture lock (ColorOS/OEM disable_gestures via WRITE_SECURE_SETTINGS).
+    // Triple-pressing either volume key toggles unlocked mode while staying on the current screen.
+    private boolean gestureLockActive;
+    private boolean manuallyUnlocked;
+    private int lastVolKeyCode;
+    private int volTapCount;
+    private long lastVolTapMs;
+    private int swallowVolUpCode;
+    private Toast gestureToast;
+    private final BroadcastReceiver screenOffReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            releaseGestureLock();
+        }
+    };
+    private boolean screenOffRegistered;
+
+    static boolean isGestureLockEnabled(Context c) {
+        return c.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_GESTURE_LOCK, true);
+    }
+
+    static void setGestureLockEnabled(Context c, boolean enabled) {
+        c.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_GESTURE_LOCK, enabled).apply();
+    }
+
+    static boolean hasSecureSettingsPermission(Context c) {
+        return c.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void applyGestureLock() {
+        if (gestureLockActive || manuallyUnlocked || !hasWindowFocus()) return;
+        if (!isGestureLockEnabled(this) || !hasSecureSettingsPermission(this)) return;
+        try {
+            if (Settings.Secure.putInt(getContentResolver(), SECURE_DISABLE_GESTURES, 1))
+                gestureLockActive = true;
+        } catch (SecurityException | RuntimeException ignored) { }
+    }
+
+    private void releaseGestureLock() {
+        if (!gestureLockActive) return;
+        gestureLockActive = false;
+        try {
+            Settings.Secure.putInt(getContentResolver(), SECURE_DISABLE_GESTURES, 0);
+        } catch (SecurityException | RuntimeException ignored) { }
+    }
+
+    private void vibrateBrief(long ms) {
+        Vibrator v = getSystemService(Vibrator.class);
+        if (v != null && v.hasVibrator())
+            v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+    }
+
+    private void showGestureToast(int resId) {
+        if (gestureToast != null) gestureToast.cancel();
+        gestureToast = Toast.makeText(this, resId, Toast.LENGTH_SHORT);
+        gestureToast.show();
+    }
+
+    private void toggleGestureLock() {
+        if (!isGestureLockEnabled(this) || !hasSecureSettingsPermission(this)) return;
+        manuallyUnlocked = !manuallyUnlocked;
+        if (manuallyUnlocked) {
+            releaseGestureLock();
+            vibrateBrief(35);
+            showGestureToast(R.string.gesture_unlocked_toast);
+        } else {
+            applyGestureLock();
+            vibrateBrief(25);
+            showGestureToast(R.string.gesture_locked_toast);
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -49,6 +138,17 @@ public final class MainActivity extends Activity {
         else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
+
+        // Fail-safe: always restore Android system gestures on screen off or uncaught crash.
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(screenOffReceiver, filter);
+        screenOffRegistered = true;
+        final Thread.UncaughtExceptionHandler prevHandler = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, ex) -> {
+            releaseGestureLock();
+            if (prevHandler != null) prevHandler.uncaughtException(t, ex);
+        });
     }
 
     @Override
@@ -117,26 +217,75 @@ public final class MainActivity extends Activity {
             if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backWithoutGesture();
             return true;
         }
+        int code = e.getKeyCode();
         int usage;
-        switch (e.getKeyCode()) {
+        switch (code) {
             case KeyEvent.KEYCODE_VOLUME_UP: usage = PanelLink.USAGE_VOLUME_UP; break;
             case KeyEvent.KEYCODE_VOLUME_DOWN: usage = PanelLink.USAGE_VOLUME_DOWN; break;
             default: return super.dispatchKeyEvent(e);
         }
-        if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
-            link.key(usage, e.getAction() == KeyEvent.ACTION_DOWN);
+        int action = e.getAction();
+        if (action == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+            long now = SystemClock.uptimeMillis();
+            if (code == lastVolKeyCode && now - lastVolTapMs <= VOL_TRIPLE_GAP_MS) {
+                ++volTapCount;
+            } else {
+                lastVolKeyCode = code;
+                volTapCount = 1;
+            }
+            lastVolTapMs = now;
+            if (volTapCount >= 3 && isGestureLockEnabled(this) && hasSecureSettingsPermission(this)) {
+                volTapCount = 0;
+                swallowVolUpCode = code;
+                toggleGestureLock();
+                return true;
+            }
+            link.key(usage, true);
+        } else if (action == KeyEvent.ACTION_UP) {
+            if (swallowVolUpCode == code) {
+                swallowVolUpCode = 0;
+                return true;
+            }
+            link.key(usage, false);
+        }
         return true;
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus) return;
+        if (!hasFocus) {
+            releaseGestureLock();
+            return;
+        }
         WindowInsetsController c = getWindow().getInsetsController();
         if (c != null) {
             c.hide(WindowInsets.Type.systemBars());
             c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         }
+        applyGestureLock();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (hasWindowFocus()) applyGestureLock();
+    }
+
+    @Override
+    protected void onPause() {
+        releaseGestureLock();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        releaseGestureLock();
+        if (screenOffRegistered) {
+            unregisterReceiver(screenOffReceiver);
+            screenOffRegistered = false;
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -159,6 +308,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        releaseGestureLock();
+        manuallyUnlocked = false;
         sound.stop();
         link.stop();
         homeReady.stop();

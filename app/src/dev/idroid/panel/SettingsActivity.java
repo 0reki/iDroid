@@ -44,7 +44,7 @@ public final class SettingsActivity extends Activity {
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, logsDetail, gestureLockDetail;
     private boolean checking, collecting;
 
     @Override
@@ -124,7 +124,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = gestureLockDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -138,6 +138,8 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
+        gestureLockDetail = row(g, getString(R.string.settings_gesture_lock), gestureLockSummary(), v -> toggleGestureLock());
+        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(null);
@@ -227,6 +229,19 @@ public final class SettingsActivity extends Activity {
     }
 
     // ---- what the rows do ----
+
+    private String gestureLockSummary() {
+        if (!MainActivity.hasSecureSettingsPermission(this))
+            return getString(R.string.settings_gesture_lock_need_adb);
+        return getString(MainActivity.isGestureLockEnabled(this)
+                ? R.string.settings_gesture_lock_on : R.string.settings_gesture_lock_off);
+    }
+
+    private void toggleGestureLock() {
+        boolean next = !MainActivity.isGestureLockEnabled(this);
+        MainActivity.setGestureLockEnabled(this, next);
+        if (gestureLockDetail != null) gestureLockDetail.setText(gestureLockSummary());
+    }
 
     private void checkUpdate() {
         if (checking) return;

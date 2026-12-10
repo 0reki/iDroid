@@ -57,6 +57,7 @@ final class AudioLink {
                 int frame = channels * 2;
                 int mask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
                 int tenth = rate / 10 * frame;  // bytes in 100 ms
+                int minBuf = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
                 track = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -64,14 +65,15 @@ final class AudioLink {
                         .setAudioFormat(new AudioFormat.Builder()
                                 .setSampleRate(rate).setChannelMask(mask)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                        .setBufferSizeInBytes(Math.max(2 * tenth,
-                                AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)))
+                        .setBufferSizeInBytes(Math.max(rate * 6 / 100 * frame, minBuf))
                         .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         .build();
                 track.play();
-                byte[] samples = new byte[tenth / 10];  // 10 ms
-                final int target = rate * 8 / 100;      // frames the track should have ahead: 80 ms
-                byte[] cushion = new byte[target * frame];  // that much silence
+                byte[] samples = new byte[rate / 200 * frame];  // 5 ms chunks for snappy latency
+                final int target = rate * 25 / 1000;            // frames ahead: 25 ms (down from 80 ms)
+                final int keepBytes = rate * 35 / 1000 * frame; // trim target when skipping lag
+                byte[] cushion = new byte[target * frame];      // initial silence head-start
                 float level = 0;                        // frames it has, averaged over half a second
                 int written = 0;                        // frames given to it (wraps, as its position does)
                 int playing = rate;                     // the rate it plays at
@@ -84,10 +86,9 @@ final class AudioLink {
                         // start, or it would run dry at every late cycle from here on.
                         written += Math.max(0, track.write(cushion, 0, cushion.length)) / frame;
                         level = target;
-                    } else if (ahead * frame + in.available() > 3 * tenth) {
-                        // Far behind (the track was held up): what is over 100 ms is lost,
-                        // rather than the sound staying late.
-                        int skip = Math.min(in.available(), ahead * frame + in.available() - tenth);
+                    } else if (ahead * frame + in.available() > tenth) {
+                        // Far behind (>100 ms): trim down to ~35 ms rather than staying late.
+                        int skip = Math.min(in.available(), ahead * frame + in.available() - keepBytes);
                         skip -= skip % frame;
                         while (skip > 0) skip -= in.skipBytes(Math.min(skip, samples.length));
                     }

@@ -123,6 +123,12 @@
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
     <string name="settings_title">设置</string>
+    <string name="settings_gesture_lock">独占全面屏手势</string>
+    <string name="settings_gesture_lock_on">已开启：屏蔽安卓手势与通知栏（快按 3 次音量键解锁）</string>
+    <string name="settings_gesture_lock_off">已关闭：保留安卓原生手势与通知栏</string>
+    <string name="settings_gesture_lock_need_adb">需一次性 ADB 授权 WRITE_SECURE_SETTINGS 权限</string>
+    <string name="gesture_unlocked_toast">已解锁安卓手势与通知栏（再快按 3 次音量键重新锁定）</string>
+    <string name="gesture_locked_toast">已锁定安卓手势与通知栏（快按 3 次音量键解锁）</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_feedback">反馈问题</string>

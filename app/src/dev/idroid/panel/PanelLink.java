@@ -9,6 +9,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
@@ -72,7 +73,12 @@ final class PanelLink {
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
         if (nanos != touchTime) {
             touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
+            // Pack TIME + TOUCH into one 40-byte chunk to halve loopback writes.
+            ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(TIME).putLong(nanos).putLong(0)
+                    .putInt(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y);
+            send(b);
+            return;
         }
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
@@ -139,13 +145,31 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        ArrayList<byte[]> batch = new ArrayList<>(16);
+        byte[] coalesced = new byte[1024];
         while (running) {
             try {
-                byte[] packet = outgoing.take();
+                byte[] first = outgoing.take();
                 Socket s = socket;
                 if (s == null) continue;
+                batch.clear();
+                batch.add(first);
+                outgoing.drainTo(batch, 63);
                 OutputStream out = s.getOutputStream();
-                out.write(packet);
+                if (batch.size() == 1) {
+                    out.write(first);
+                } else {
+                    int total = 0;
+                    for (int i = 0; i < batch.size(); ++i) total += batch.get(i).length;
+                    if (total > coalesced.length) coalesced = new byte[total];
+                    int off = 0;
+                    for (int i = 0; i < batch.size(); ++i) {
+                        byte[] p = batch.get(i);
+                        System.arraycopy(p, 0, coalesced, off, p.length);
+                        off += p.length;
+                    }
+                    out.write(coalesced, 0, total);
+                }
                 out.flush();
             } catch (InterruptedException e) {
                 return;

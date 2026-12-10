@@ -125,6 +125,12 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
+    <string name="settings_gesture_lock">Exclusive full-screen gestures</string>
+    <string name="settings_gesture_lock_on">On: blocks Android gestures &amp; status bar (triple-press volume to unlock)</string>
+    <string name="settings_gesture_lock_off">Off: Android system gestures stay active</string>
+    <string name="settings_gesture_lock_need_adb">Needs ADB grant: pm grant dev.idroid.panel android.permission.WRITE_SECURE_SETTINGS</string>
+    <string name="gesture_unlocked_toast">Android gestures &amp; status bar unlocked (triple-press volume to re-lock)</string>
+    <string name="gesture_locked_toast">Android gestures &amp; status bar locked (triple-press volume to unlock)</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
     <string name="settings_feedback">Report a problem</string>

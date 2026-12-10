@@ -58,6 +58,7 @@ static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
 static uint32_t g_on_screen_seq;
+static uint64_t g_last_id;                      // last presented buffer ID (for instant resume)
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
@@ -108,7 +109,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     close(fence);
   }
   pthread_mutex_lock(&g_lock);
-  if (shown->replaced && shown->generation == g_generation && g_client >= 0)
+  if (shown->replaced && shown->replaced_seq != 0 && shown->generation == g_generation && g_client >= 0)
     send_released(g_client, shown->replaced_seq);
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
@@ -161,6 +162,7 @@ static void forget_buffers(void) {
     if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
     g_buffers[i].buffer = NULL;
   }
+  g_last_id = 0;
 }
 
 static void serve(int fd) {
@@ -215,6 +217,7 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       if (b) {
         ++g_frames;
+        g_last_id = id;
         apply(b->buffer, b->width, b->height, fence, p.c);
       } else {
         if (fence >= 0) close(fence);
@@ -278,8 +281,19 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   g_rate_set = 0;  // a new layer has no rate yet
   // The frame that was on the old layer went with it.
-  if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq);
+  if (g_on_screen && g_client >= 0 && g_on_screen_seq != 0) send_released(g_client, g_on_screen_seq);
   g_on_screen = 0;
+  g_on_screen_seq = 0;
+  // Re-attach the last known buffer immediately on resume so an idle iOS screen shows
+  // on the very first VSync without waiting for backboardd to draw a new frame.
+  if (g_layer && g_last_id) {
+    for (int i = 0; i < kBuffers; ++i) {
+      if (g_buffers[i].buffer && g_buffers[i].id == g_last_id) {
+        apply(g_buffers[i].buffer, g_buffers[i].width, g_buffers[i].height, -1, 0);
+        break;
+      }
+    }
+  }
   send_showing();
   if (!g_started) {
     g_started = 1;

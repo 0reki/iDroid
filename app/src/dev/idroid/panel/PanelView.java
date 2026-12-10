@@ -397,8 +397,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final int SYNTHETIC = -2;
     /** Where a committed back's finger leaves the glass, at least: past iOS's halfway. */
     private static final float BACK_COMMIT_X = 0.6f;
-    private static final int BACK_END_STEPS = 4;
-    private static final long BACK_END_STEP_MS = 12;
+    private static final int BACK_END_STEPS = 2;
+    private static final long BACK_END_STEP_MS = 8;
     private int backFinger = -1;       // main thread: the slot of the swipe under way
     private boolean backEnding;        // main thread: it is moving to its end
     private float backX, backY;        // where it is on the panel, 0..1

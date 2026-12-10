@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v5\n"
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -80,6 +80,7 @@ var launchdDisabledLabels = []string{
 	// OTA / crash reporters / daemons that immediately brk on unsupported host features.
 	"com.apple.OTACrashCopier",
 	"com.apple.mobile.softwareupdated",
+	"com.apple.softwareupdateservicesd",
 	"com.apple.DumpBasebandCrash",
 	"com.apple.mobile.lockdown",
 	"com.apple.terminusd",
@@ -155,6 +156,7 @@ var launchdDisabledLabels = []string{
 
 	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
 	"com.apple.cloudd",
+	"com.apple.icloudmailagent",
 	"com.apple.apsd",
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
@@ -323,7 +325,9 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.devicerecoveryassistant":          true,
 	"com.apple.dhcp6d":                           true,
 	"com.apple.sntpd":                            true,
-	"com.apple.bluetoothd":                       true,
+	// bluetoothd is intentionally omitted from CoreKeep (and from Disabled): keeping its
+	// MachServices lets clients complete bootstrap_look_up without retry-looping, while
+	// stripping RunAtLoad/KeepAlive prevents its 6s crash-respawn loop (~220 MB churn).
 	"com.apple.wifid":                            true,
 	"com.apple.WirelessRadioManager":             true,
 	"com.apple.PerfPowerServices":                true,
@@ -507,6 +511,9 @@ func jobCmd(args []string) error {
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if err := pruneLaunchdCache(*root); err != nil {
+		return err
 	}
 	return ensureOwnJobs(*root)
 }

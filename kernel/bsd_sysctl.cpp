@@ -2,10 +2,13 @@
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory.
+#include <fcntl.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -45,6 +48,76 @@ int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
   return static_cast<int64_t>(si.totalram) * si.mem_unit;
+}
+
+// Live host memory availability from /proc/meminfo, cached for 250 ms so hot callers
+// (runningboardd / SpringBoard) see real Android memory pressure without spamming procfs.
+struct MemSnapshot {
+  int64_t total_bytes;
+  int64_t avail_bytes;
+  int32_t level_pct;
+};
+
+MemSnapshot host_mem_snapshot() {
+  static std::atomic<uint64_t> cached_ms{0};
+  static std::atomic<int64_t> cached_total{0};
+  static std::atomic<int64_t> cached_avail{0};
+  static std::atomic<int32_t> cached_level{80};
+
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+  uint64_t last = cached_ms.load(std::memory_order_relaxed);
+  if (last && now_ms - last < 250) {
+    return {cached_total.load(std::memory_order_relaxed),
+            cached_avail.load(std::memory_order_relaxed),
+            cached_level.load(std::memory_order_relaxed)};
+  }
+
+  int64_t total_kb = 0, avail_kb = 0, free_kb = 0, cached_kb = 0;
+  int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      auto parse_kb = [&](const char* key) -> int64_t {
+        const char* p = strstr(buf, key);
+        if (!p) return 0;
+        p += strlen(key);
+        while (*p == ' ' || *p == '\t') ++p;
+        return strtoll(p, nullptr, 10);
+      };
+      total_kb = parse_kb("MemTotal:");
+      avail_kb = parse_kb("MemAvailable:");
+      free_kb = parse_kb("MemFree:");
+      cached_kb = parse_kb("Cached:");
+    }
+  }
+  if (total_kb <= 0) total_kb = memsize() / 1024;
+  if (avail_kb <= 0) avail_kb = free_kb + cached_kb;
+  if (avail_kb < 0) avail_kb = 0;
+  if (avail_kb > total_kb) avail_kb = total_kb;
+
+  int32_t pct = total_kb > 0 ? static_cast<int32_t>((avail_kb * 100) / total_kb) : 50;
+  if (pct < 1) pct = 1;
+  if (pct > 100) pct = 100;
+  int64_t total_b = total_kb * 1024;
+  int64_t avail_b = avail_kb * 1024;
+
+  cached_total.store(total_b, std::memory_order_relaxed);
+  cached_avail.store(avail_b, std::memory_order_relaxed);
+  cached_level.store(pct, std::memory_order_relaxed);
+  cached_ms.store(now_ms, std::memory_order_relaxed);
+  return {total_b, avail_b, pct};
+}
+
+int32_t host_memory_pressure() {
+  int32_t pct = host_mem_snapshot().level_pct;
+  if (pct < 12) return 2;  // critical
+  if (pct < 25) return 1;  // warn
+  return 0;                // normal
 }
 
 Value str(const char* s) { return {T::kStr, s}; }
@@ -111,7 +184,7 @@ const Entry kEntries[] = {
     {"kern.prng.user_reseed_count", {0}, [] { return i64(0); }},
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
-    {"kern.memorystatus_level", {0}, [] { return i32(80); }},
+    {"kern.memorystatus_level", {0}, [] { return i32(host_mem_snapshot().level_pct); }},
     {"hw.machine", {6, 1}, [] { return str("iPhone14,7"); }},
     {"hw.model", {6, 2}, [] { return str("D27AP"); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
@@ -153,8 +226,11 @@ const Entry kEntries[] = {
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(1); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
-    {"vm.memory_pressure", {0}, [] { return i32(0); }},
-    {"vm.page_free_count", {0}, [] { return i32(100000); }},
+    {"vm.memory_pressure", {0}, [] { return i32(host_memory_pressure()); }},
+    {"vm.page_free_count", {0}, [] {
+       int64_t pages = host_mem_snapshot().avail_bytes / 16384;
+       return i32(pages > 4096 ? pages : 4096);
+     }},
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},
     {"vm.shared_region_pager_reclaimed", {0}, [] { return i32(0); }},
     {"vm.malloc_ranges", {0}, [] { return str("0x400000000:0x500000000 0x780000000:0xfc0000000"); }},
@@ -302,6 +378,9 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
 }
 
 }  // namespace
+
+int32_t memorystatus_level() { return host_mem_snapshot().level_pct; }
+int64_t memorystatus_available_bytes() { return host_mem_snapshot().avail_bytes; }
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctl(Ctx&, const uint64_t* a) {
