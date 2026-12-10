@@ -36,6 +36,8 @@ final class Gpu {
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
+    /** PID of the running libgpuhost.so process (-1 when not running), for ADPF hint sessions. */
+    static volatile int hostPid = -1;
 
     private Gpu() { }
 
@@ -81,7 +83,8 @@ final class Gpu {
                 Process p = launch(cmd, dir, log);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver") + ")");
+                    hostPid = processPid(p);
+                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver") + ", pid " + hostPid + ")");
                     remember(c, home, turnip);
                     return options(c);
                 }
@@ -215,6 +218,16 @@ final class Gpu {
         b.environment().put("HOME", dir.getPath());
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
+    }
+
+    private static int processPid(Process p) {
+        String s = p.toString();
+        int i = s.indexOf("pid=");
+        if (i < 0) return -1;
+        i += 4;
+        int j = i;
+        while (j < s.length() && Character.isDigit(s.charAt(j))) ++j;
+        try { return Integer.parseInt(s.substring(i, j)); } catch (NumberFormatException e) { return -1; }
     }
 
     /**

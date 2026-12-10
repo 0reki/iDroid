@@ -11,10 +11,13 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PerformanceHintManager;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
+import android.util.Log;
+import android.view.Choreographer;
 import android.view.KeyEvent;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -23,6 +26,10 @@ import android.widget.Toast;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The iPhone that runs on this device: boots it (Kernel) and shows its screen, on the whole
@@ -33,7 +40,9 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "idroid_prefs";
     private static final String PREF_GESTURE_LOCK = "gesture_lock";
     private static final String SECURE_DISABLE_GESTURES = "disable_gestures";
+    private static final String SECURE_HIDE_GESTURE_BAR = "hide_gesture_bar_enable";
     private static final long VOL_TRIPLE_GAP_MS = 380;
+    private static final long ADPF_TARGET_NS = 8_333_333L;  // 120 Hz
 
     private PanelLink link;
     private AudioLink sound;
@@ -43,12 +52,30 @@ public final class MainActivity extends Activity {
     // Exclusive full-screen gesture lock (ColorOS/OEM disable_gestures via WRITE_SECURE_SETTINGS).
     // Triple-pressing either volume key toggles unlocked mode while staying on the current screen.
     private boolean gestureLockActive;
+    private int savedHideGestureBar = -1;
     private boolean manuallyUnlocked;
     private int lastVolKeyCode;
     private int volTapCount;
     private long lastVolTapMs;
     private int swallowVolUpCode;
     private Toast gestureToast;
+
+    // Android Performance Hint Manager (ADPF, API 31+): reports 120 Hz frame pacing for the UI
+    // and libgpuhost.so threads so OEM governors lift conservative big-core frequency caps.
+    private PerformanceHintManager.Session adpfSession;
+    private int adpfBoundGpuPid = -1;
+    private int adpfTidCount;
+    private long adpfLastFrames;
+    private long adpfLastFrameNs;
+    private boolean adpfChoreographerActive;
+    private final Choreographer.FrameCallback adpfTick = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            if (!adpfChoreographerActive) return;
+            reportAdpfFrame(frameTimeNanos);
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
     private final BroadcastReceiver screenOffReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -73,8 +100,13 @@ public final class MainActivity extends Activity {
         if (gestureLockActive || manuallyUnlocked || !hasWindowFocus()) return;
         if (!isGestureLockEnabled(this) || !hasSecureSettingsPermission(this)) return;
         try {
-            if (Settings.Secure.putInt(getContentResolver(), SECURE_DISABLE_GESTURES, 1))
+            if (Settings.Secure.putInt(getContentResolver(), SECURE_DISABLE_GESTURES, 1)) {
                 gestureLockActive = true;
+                savedHideGestureBar = Settings.Secure.getInt(getContentResolver(), SECURE_HIDE_GESTURE_BAR, -1);
+                if (savedHideGestureBar == 0) {
+                    Settings.Secure.putInt(getContentResolver(), SECURE_HIDE_GESTURE_BAR, 1);
+                }
+            }
         } catch (RuntimeException ignored) { }
     }
 
@@ -83,7 +115,116 @@ public final class MainActivity extends Activity {
         gestureLockActive = false;
         try {
             Settings.Secure.putInt(getContentResolver(), SECURE_DISABLE_GESTURES, 0);
+            if (savedHideGestureBar == 0) {
+                Settings.Secure.putInt(getContentResolver(), SECURE_HIDE_GESTURE_BAR, 0);
+            }
+            savedHideGestureBar = -1;
         } catch (RuntimeException ignored) { }
+    }
+
+    private int[] collectAdpfTids(int gpuPid) {
+        List<Integer> list = new ArrayList<>();
+        list.add(android.os.Process.myTid());
+        if (gpuPid > 0) {
+            File[] tasks = new File("/proc/" + gpuPid + "/task").listFiles();
+            if (tasks != null) {
+                for (File f : tasks) {
+                    try {
+                        int tid = Integer.parseInt(f.getName());
+                        if (tid > 0 && !list.contains(tid)) list.add(tid);
+                        if (list.size() >= 24) break;
+                    } catch (NumberFormatException ignored) { }
+                }
+            }
+        }
+        int[] out = new int[list.size()];
+        for (int i = 0; i < out.length; ++i) out[i] = list.get(i);
+        return out;
+    }
+
+    private void startAdpf() {
+        if (Build.VERSION.SDK_INT < 31) return;
+        ensureAdpfSession();
+        if (!adpfChoreographerActive) {
+            adpfChoreographerActive = true;
+            adpfLastFrames = DisplayLink.frames();
+            adpfLastFrameNs = 0;
+            Choreographer.getInstance().postFrameCallback(adpfTick);
+        }
+    }
+
+    private void stopAdpf() {
+        adpfChoreographerActive = false;
+        if (Build.VERSION.SDK_INT >= 31 && adpfSession != null) {
+            try { adpfSession.close(); } catch (RuntimeException ignored) { }
+            adpfSession = null;
+            adpfBoundGpuPid = -1;
+            adpfTidCount = 0;
+        }
+    }
+
+    private void ensureAdpfSession() {
+        if (Build.VERSION.SDK_INT < 31) return;
+        int gpuPid = Gpu.hostPid;
+        if (adpfSession != null && gpuPid == adpfBoundGpuPid) return;
+        PerformanceHintManager mgr = getSystemService(PerformanceHintManager.class);
+        if (mgr == null) return;
+        int[] tids = collectAdpfTids(gpuPid);
+        if (tids.length == 0) return;
+        if (adpfSession != null && Build.VERSION.SDK_INT >= 34) {
+            try {
+                adpfSession.setThreads(tids);
+                adpfBoundGpuPid = gpuPid;
+                adpfTidCount = tids.length;
+                Log.i("iDroid", "ADPF 120 Hz hint updated (" + tids.length + " threads, gpuPid=" + gpuPid + ")");
+                return;
+            } catch (RuntimeException ignored) { }
+        }
+        if (adpfSession != null) {
+            try { adpfSession.close(); } catch (RuntimeException ignored) { }
+            adpfSession = null;
+        }
+        try {
+            adpfSession = mgr.createHintSession(tids, ADPF_TARGET_NS);
+            if (adpfSession != null) {
+                adpfBoundGpuPid = gpuPid;
+                adpfTidCount = tids.length;
+                Log.i("iDroid", "ADPF 120 Hz hint active (" + tids.length + " threads, gpuPid=" + gpuPid + ")");
+            }
+        } catch (RuntimeException e) {
+            // Fall back to UI thread alone if OEM blocks cross-process TIDs in one session.
+            if (tids.length > 1) {
+                try {
+                    adpfSession = mgr.createHintSession(new int[]{android.os.Process.myTid()}, ADPF_TARGET_NS);
+                    if (adpfSession != null) {
+                        adpfBoundGpuPid = gpuPid;
+                        adpfTidCount = 1;
+                        Log.i("iDroid", "ADPF 120 Hz hint active (1 ui thread)");
+                    }
+                } catch (RuntimeException ignored) { }
+            }
+        }
+    }
+
+    private void reportAdpfFrame(long frameTimeNanos) {
+        if (Build.VERSION.SDK_INT < 31) return;
+        if (adpfSession == null || (Gpu.hostPid > 0 && adpfBoundGpuPid != Gpu.hostPid)) {
+            ensureAdpfSession();
+        }
+        if (adpfSession == null || !DisplayLink.LOADED) return;
+        long frames = DisplayLink.frames();
+        if (frames != adpfLastFrames) {
+            adpfLastFrames = frames;
+            if (adpfLastFrameNs > 0) {
+                long dt = frameTimeNanos - adpfLastFrameNs;
+                if (dt >= 500_000L && dt <= 50_000_000L) {
+                    try { adpfSession.reportActualWorkDuration(dt); } catch (RuntimeException ignored) { }
+                }
+            }
+            adpfLastFrameNs = frameTimeNanos;
+        } else {
+            adpfLastFrameNs = 0;
+        }
     }
 
     private void vibrateBrief(long ms) {
@@ -270,11 +411,13 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (hasWindowFocus()) applyGestureLock();
+        startAdpf();
     }
 
     @Override
     protected void onPause() {
         releaseGestureLock();
+        stopAdpf();
         super.onPause();
     }
 

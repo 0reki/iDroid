@@ -125,7 +125,7 @@ final class GuestFiles {
     }
 
     // fwprep owns the job cache, which a firmware install replaces.
-    private static final String LAUNCHD_PRUNE_VERSION = "p1-2-v6\n";
+    private static final String LAUNCHD_PRUNE_VERSION = "p1-2-v7\n";
 
     private static void daemonJobs(Context c, File root) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");

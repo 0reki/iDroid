@@ -14,7 +14,6 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <string_view>
 
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -23,8 +22,6 @@
 #include "memobj.h"
 #include "trap.h"
 #include "vm.h"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -477,6 +474,47 @@ Sys resolve4(const uint64_t* a) {
   return Sys::ok();
 }
 
+// IPv6 counterpart to resolve4: queries Android's dnsproxyd for AF_INET6 / SOCK_STREAM
+// addresses and writes packed 16-byte in6_addr entries to the guest buffer.
+Sys resolve6(const uint64_t* a) {
+  if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
+  if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
+    return Sys::fail(d::EFAULT_);
+  const char* name = gp<char>(a[4]);
+  for (size_t i = 0; i < a[5]; ++i)
+    if (static_cast<unsigned char>(name[i]) <= ' ') return Sys::fail(d::EINVAL_);
+  auto* len = gp<size_t>(a[3]);
+  size_t cap = *len;
+  *len = 0;
+  if (!cap) return Sys::ok();
+  if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return Sys::fail(d::err(errno));
+  timeval tv{5, 0};
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
+  char query[320];
+  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 %d 1 6 0", int(a[5]), name, AF_INET6) + 1;
+  char status[4];
+  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0 &&
+      send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
+      !memcmp(status, "222", 4)) {
+    uint32_t present;
+    struct Result6 { uint32_t header[5]; sockaddr_in6 addr; uint32_t canon_len; } result;
+    static_assert(sizeof(Result6) == 52);
+    while (*len + 16 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
+           recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
+           ntohl(result.header[4]) == sizeof(sockaddr_in6) &&
+           result.addr.sin6_family == AF_INET6 && !result.canon_len) {
+      memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin6_addr, 16);
+      *len += 16;
+    }
+  }
+  close(fd);
+  return Sys::ok();
+}
+
 bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
   switch (n) {
@@ -509,11 +547,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
+      // Network.framework / NSURLSession clients retry QUIC path migration indefinitely
+      // without NECP flow registrations (and UDP control messages return ENOTSUP).
+      // Fail UDP:443 connectx fast with ENETUNREACH so every app's TCP/TLS candidate wins.
+      if (!e &&
+          ((dst.storage.ss_family == AF_INET &&
+            reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443)) ||
+           (dst.storage.ss_family == AF_INET6 &&
+            reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port == htons(443)))) {
         int type;
         socklen_t length = sizeof type;
         if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)

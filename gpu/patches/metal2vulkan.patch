@@ -44,6 +44,18 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              );
              device.cmd_pipeline_barrier2(
                  command,
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 760084ebf3718c0aae7957a5d8c1d671f2cc3707..56bf9fbe9ecf9c061ee208f39f405a6469f7b3b8 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -341,6 +341,7 @@ impl Device {
+         length: u64,
+         copied: u64,
+     ) -> Result<Buffer, Error> {
++        self.core().any_managed.store(true, std::sync::atomic::Ordering::Relaxed);
+         crate::command::not_in_scheduled_handler()?;
+         if length == 0 {
+             return Err(Error::Refused(Refusal::EmptyBuffer));
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
 index a4b510afd6e73bde83b9c8b1375d338b150075ef..784988530109433f64f2b74df188c825c6b91c6e 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
@@ -110,7 +122,7 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..784988530109433f64f2b74df188c825
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f478101a9 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..553ac3530c594393c716ec6d6b7a5afb53f54b60 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -266,16 +266,24 @@ pub(crate) struct Core {
@@ -140,7 +152,16 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f
      /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
      /// the render pass objects the device keeps.
      pub(crate) render_passes: crate::render_pass::RenderPasses,
-@@ -674,6 +682,7 @@ impl Device {
+@@ -447,6 +455,8 @@ pub(crate) struct Core {
+     pub(crate) ids: Ids,
+     /// The heaps' ids in the hazard sets, which their resources take.
+     pub(crate) heap_ids: HeapIds,
++    /// True once any `StorageMode::Managed` buffer has been created on this device.
++    pub(crate) any_managed: std::sync::atomic::AtomicBool,
+     /// The translator, for what device creation enables, under the identity domains.
+     pub(crate) translator: metal2vulkan::device::Device,
+     /// The lowered kernels on disk, and the `VkPipelineCache` every pipeline is made through with
+@@ -674,6 +684,7 @@ impl Device {
              mut portability,
              mut feedback_loop,
              mut divisor,
@@ -148,7 +169,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f
              mut border_swizzle,
              mut linear_attachment,
              mut fault,
-@@ -731,6 +740,9 @@ impl Device {
+@@ -731,6 +742,9 @@ impl Device {
          if capabilities.feedback_loop {
              features = features.push_next(&mut feedback_loop);
          }
@@ -158,7 +179,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f
          if enabled(ash::khr::vertex_attribute_divisor::NAME)
              || enabled(ash::ext::vertex_attribute_divisor::NAME)
          {
-@@ -860,7 +872,9 @@ impl Device {
+@@ -860,7 +874,9 @@ impl Device {
              properties.properties.limits.timestamp_period,
              families[family as usize].timestamp_valid_bits,
          );
@@ -169,7 +190,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f
          // SAFETY: the device was made from `raw` with `capabilities.extensions`.
          let imports = unsafe {
              Imports::new(
-@@ -941,6 +955,9 @@ impl Device {
+@@ -941,6 +957,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -179,7 +200,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,10 +995,12 @@ impl Device {
+@@ -978,10 +997,12 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -192,7 +213,15 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f
              render_passes,
              fault,
              mesh,
-@@ -2031,6 +2050,14 @@ impl Core {
+@@ -1049,6 +1070,7 @@ impl Device {
+             spans: crate::fault::Spans::default(),
+             ids: Ids::new(),
+             heap_ids: HeapIds::default(),
++            any_managed: std::sync::atomic::AtomicBool::new(false),
+             translator,
+             caches,
+             stage_memory_ceiling: options.stage_memory_ceiling,
+@@ -2031,6 +2053,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -700,10 +729,57 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e37fafc256 100644
+index 45de8de36205079ee291d19411ce04e9ca03bf13..df4bc4cf99ea47e4bc4cfa7e02d6fcd9fbf4b5ee 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1093,6 +1093,14 @@ impl Pass {
+@@ -467,6 +467,14 @@ pub struct RenderPassDescriptor {
+     /// device does not offer, or in a pass with a depth attachment. A draw whose fragment function interpolates at a sample in such a
+     /// pass is not built either ([`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)).
+     pub sample_positions: Vec<crate::SamplePosition>,
++    /// Caller-verified hint that this render pass will not interrupt rendering mid-pass:
++    /// allows `StoreAction::DontCare` and `StoreAction::MultisampleResolve` to emit
++    /// `VK_ATTACHMENT_STORE_OP_DONT_CARE` on dynamic rendering (saving GMEM->SYSMEM
++    /// tile writebacks on TBDR GPUs such as Adreno).
++    pub discard_store: bool,
++    /// Textures bound for reads by draws inside this pass, pre-checked for attachment
++    /// hazard overlap and heap alias layout transitions before `vkCmdBeginRendering`.
++    pub pre_read_textures: Vec<Texture>,
+ }
+ 
+ impl RenderPassDescriptor {
+@@ -887,6 +895,7 @@ pub(crate) struct Pass {
+     /// the pass; `None` on a device with the loop, where the pass is a dynamic
+     /// rendering.
+     pub(crate) objects: Option<crate::render_pass::Begun>,
++    pub(crate) discard_store: bool,
+ }
+ 
+ #[cfg(test)]
+@@ -900,6 +909,23 @@ thread_local! {
+ impl Pass {
+     /// Every attachment's image once, colors first: the stencil attachment's only where there is
+     /// no depth attachment, whose image it otherwise is.
++    /// Reverts any `DONT_CARE` store ops back to `STORE` when a pass may interrupt.
++    pub(crate) fn force_store_ops(&mut self) {
++        self.discard_store = false;
++        for t in self.colors.iter_mut().flatten() {
++            t.store = vk::AttachmentStoreOp::STORE;
++        }
++        for t in &mut self.planes {
++            t.store = vk::AttachmentStoreOp::STORE;
++        }
++        if let Some(t) = &mut self.depth {
++            t.store = vk::AttachmentStoreOp::STORE;
++        }
++        if let Some(t) = &mut self.stencil {
++            t.store = vk::AttachmentStoreOp::STORE;
++        }
++    }
++
+     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
+         #[cfg(test)]
+         TARGET_WALKS.with(|walks| walks.set(walks.get() + 1));
+@@ -1093,6 +1119,14 @@ impl Pass {
                              .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
                      },
                  },
@@ -718,7 +794,39 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e3
                  LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
              };
              any_resolve |= resolve.is_some();
-@@ -1344,6 +1352,12 @@ impl Pass {
+@@ -1104,6 +1138,7 @@ impl Pass {
+                 c.store_action,
+                 clear,
+                 resolve,
++                d.discard_store,
+             )?);
+         }
+         let z = &d.depth_attachment;
+@@ -1163,6 +1198,7 @@ impl Pass {
+                     z.store_action,
+                     clear,
+                     resolve,
++                    d.discard_store,
+                 )?)
+             }
+             None => None,
+@@ -1218,6 +1254,7 @@ impl Pass {
+                     s.store_action,
+                     clear,
+                     resolve,
++                    d.discard_store,
+                 )?)
+             }
+             None => None,
+@@ -1256,6 +1293,7 @@ impl Pass {
+             resolving: any_resolve,
+             positions: None,
+             objects: None,
++            discard_store: d.discard_store,
+         };
+         let colors = pass.colors.iter().flatten();
+         let resolves = (any_resolve.then(|| colors.clone()).into_iter().flatten())
+@@ -1344,6 +1382,12 @@ impl Pass {
                      t.layout = vk::ImageLayout::GENERAL;
                  }
              }
@@ -731,10 +839,40 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e3
          }
          Ok(pass)
      }
-@@ -1556,6 +1570,20 @@ fn target(
+@@ -1384,6 +1428,7 @@ pub(crate) fn mixes_linear(
+ pub(crate) fn ops(
+     load: LoadAction,
+     store: StoreAction,
++    discard_store: bool,
+ ) -> Result<(vk::AttachmentLoadOp, vk::AttachmentStoreOp), Error> {
+     let load = match load {
+         LoadAction::DontCare => vk::AttachmentLoadOp::DONT_CARE,
+@@ -1392,6 +1437,9 @@ pub(crate) fn ops(
+     };
+     let gap = |kind| Err(Error::Unsupported(Gap::RenderPass { kind }));
+     let store = match store {
++        StoreAction::DontCare | StoreAction::MultisampleResolve if discard_store => {
++            vk::AttachmentStoreOp::DONT_CARE
++        }
+         StoreAction::DontCare
+         | StoreAction::Store
+         | StoreAction::Unknown
+@@ -1538,6 +1586,7 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
+             c.store_action,
+             clear,
+             None,
++            false,
+         )?);
+     }
+     Ok(planes)
+@@ -1554,8 +1603,23 @@ fn target(
+     store: StoreAction,
+     clear: vk::ClearValue,
      resolve: Option<Box<Resolve>>,
++    discard_store: bool,
  ) -> Result<Target, Error> {
-     let (load, store) = ops(load, store)?;
+-    let (load, store) = ops(load, store)?;
++    let (load, store) = ops(load, store, discard_store)?;
 +    // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
 +    // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
 +    // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
@@ -782,10 +920,31 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9a8150bf5 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..eeb574fd65489274e98d45d8848f1eaceef2c283 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -370,6 +370,10 @@ pub(crate) struct Draws {
+@@ -135,6 +135,20 @@ pub struct RenderPipelineState {
+     pub(crate) inner: Arc<RenderInner>,
+ }
+ 
++impl RenderPipelineState {
++    /// Whether draws with this pipeline may trigger a mid-pass rendering interrupt
++    /// (framebuffer fetch of a colour attachment, or shader writes to buffers/textures).
++    pub fn may_interrupt_pass(&self) -> bool {
++        let d = &self.inner.compiled.draws;
++        !d.fetched.is_empty()
++            || d.reads_unbound
++            || d.writes_unbound
++            || d.textures.iter().any(|&(_, _, acc)| acc.writes())
++            || d.buffers.iter().any(|&(_, _, acc)| acc.writes())
++    }
++}
++
++
+ #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ impl RenderPipelineState {
+     /// For the tests: the vertex function and the fragment function the state keeps, none for a
+@@ -370,6 +384,10 @@ pub(crate) struct Draws {
      /// (`crate::pipeline::reads_input_attachments`): the content's pipelines are made with the
      /// device's layout of them, and a draw of it binds its pass's set 3 first.
      pub(crate) inputs: bool,
@@ -796,7 +955,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
      /// Whether a function writes through an address that is not one of its slots.
      pub(crate) writes_unbound: bool,
      /// Whether a function may reach a texture through its storage image through something other
-@@ -1699,6 +1703,7 @@ fn draws(
+@@ -1699,6 +1717,7 @@ fn draws(
          handle_float_images: translated.handle_float_images,
          planes: reads_second_planes(&pipeline.layout.sets),
          inputs: reads_input_attachments(&pipeline.layout.sets),
@@ -804,7 +963,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
          writes_unbound: translated.writes_unbound_resources,
          unbound_storage: translated.unbound_storage_textures,
          writes_memory: translated.writes_memory,
-@@ -2075,6 +2080,26 @@ struct Content {
+@@ -2075,6 +2094,26 @@ struct Content {
      mesh: Option<MeshThreads>,
  }
  
@@ -831,7 +990,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
  impl RenderCompiled {
      /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
      /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
-@@ -2093,12 +2118,15 @@ impl RenderCompiled {
+@@ -2093,12 +2132,15 @@ impl RenderCompiled {
          let pipeline = translating(core, || translator.compile_render_pipeline(lowered, budget))
              .map_err(Error::translation)?;
          let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
@@ -853,7 +1012,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
              false => None,
          };
          // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
-@@ -2199,7 +2227,7 @@ impl RenderCompiled {
+@@ -2199,7 +2241,7 @@ impl RenderCompiled {
              .supports_non_zero_first_instance;
          let window = translator.profile().push_window();
          let window = (nonzero_first_instance, window);
@@ -862,7 +1021,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
              draws(pipeline, window, content.made_for.0, mesh.is_some())?;
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
-@@ -2279,20 +2307,35 @@ impl RenderCompiled {
+@@ -2279,20 +2321,35 @@ impl RenderCompiled {
              let pass = passes.compat(core, &fixed.form(), true)?;
              let bare_pass = passes.compat(core, &fixed.form(), false)?;
              let twin = words.is_some();
@@ -910,7 +1069,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
          })();
          let (pass, bare) = match made {
              Ok(made) => made,
-@@ -2850,6 +2893,15 @@ impl RenderCompiled {
+@@ -2850,6 +2907,15 @@ impl RenderCompiled {
          if let Some(op) = fixed.logic_op {
              blend = blend.logic_op_enable(true).logic_op(op);
          }
@@ -926,7 +1085,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
          // A state without rasterization takes its discard as dynamic state, which the encoder sets
          // at each bind: a static discard would leave the fragment shader and output state out of
          // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
-@@ -2890,7 +2942,7 @@ impl RenderCompiled {
+@@ -2890,7 +2956,7 @@ impl RenderCompiled {
              _ => (self.pass.as_ref(), self.draws.inputs),
          };
          info = match pass {
@@ -935,7 +1094,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
              None => info.push_next(&mut rendering),
          };
          let mut info = info
-@@ -2909,12 +2961,37 @@ impl RenderCompiled {
+@@ -2909,12 +2975,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -975,7 +1134,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
      }
  }
  
-@@ -2973,6 +3050,13 @@ fn stage_module(
+@@ -2973,6 +3064,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -990,10 +1149,87 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
          module,
          entry,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb8acf8b66 100644
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..256bcf2d610e130f3e67d19e7ed19b92eaa570b6 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -2528,10 +2528,10 @@ impl RenderCommandEncoder {
+@@ -1252,6 +1252,76 @@ fn begin(
+         }
+         building.count(Metric::OtherBarriers);
+     }
++    // Keep `DONT_CARE` stores strictly for interrupt-free dynamic rendering passes.
++    // Pre-check attachment hazard overlaps and pre-transition any aliased heap textures
++    // read by draws before `vkCmdBeginRendering` so `draw_aliases` never interrupts.
++    if pass.discard_store {
++        static HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        static SKIP_OBJ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        static SKIP_AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        static SKIP_OVERLAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let overlaps_target = descriptor.pre_read_textures.iter().any(|tex| {
++            let h = tex.hazard_id();
++            pass.targets().any(|t| t.texture.hazard_id() == h)
++        });
++        let is_obj = pass.objects.is_some();
++        let is_ahead = building.overs_ahead();
++        let is_managed = core.any_managed.load(std::sync::atomic::Ordering::Relaxed);
++        if is_obj || is_ahead || is_managed || overlaps_target {
++            pass.force_store_ops();
++            if is_obj { SKIP_OBJ.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
++            else if is_ahead { SKIP_AHEAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
++            else if overlaps_target { SKIP_OVERLAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
++        } else {
++            // Pre-flush any buffer-backed over-texture copies for textures bound in this pass
++            // before `vkCmdBeginRendering` so `draw_reaches` never interrupts mid-pass.
++            if building.copies_over() && !descriptor.pre_read_textures.is_empty() {
++                let copies = building.overs_owed(
++                    descriptor
++                        .pre_read_textures
++                        .iter()
++                        .map(|t| (Reached::Texture(TextureObject::object(t)), Access::Read)),
++                    false,
++                );
++                if !copies.is_empty() {
++                    building.record_overs(copies)?;
++                }
++            }
++            if core.heap_ids.any_linked() && !descriptor.pre_read_textures.is_empty() {
++                let uses = alias::uses(
++                    descriptor
++                        .pre_read_textures
++                        .iter()
++                        .map(|t| (t.placement(), Access::Read)),
++                );
++                if !uses.is_empty() {
++                    let mut moves = building.aliases(&uses, true)?;
++                    moves.retain(|m| !pass.targets().any(|t| t.attachment.image == m.image));
++                    if !moves.is_empty() {
++                        // SAFETY: outside any render pass; textures are kept by the command buffer.
++                        unsafe {
++                            alias::record(
++                                &core.device,
++                                command,
++                                &moves,
++                                Metric::OtherBarriers,
++                                &mut |m| building.count(m),
++                            )
++                        };
++                    }
++                }
++            }
++            let n = HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++            if n == 1 || n % 2000 == 0 {
++                eprintln!(
++                    "metal2vulkan: discard_store hit={n} skip_obj={} skip_ahead={} skip_overlap={}",
++                    SKIP_OBJ.load(std::sync::atomic::Ordering::Relaxed),
++                    SKIP_AHEAD.load(std::sync::atomic::Ordering::Relaxed),
++                    SKIP_OVERLAP.load(std::sync::atomic::Ordering::Relaxed),
++                );
++            }
++        }
++    }
+     // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+     // texture until it retires; each attachment, and each stand-in, is in the layout the pass
+     // names.
+@@ -2528,10 +2598,10 @@ impl RenderCommandEncoder {
              .expect("an encoder holds its command buffer's recording until it ends");
          if self.inputs.is_none() {
              let set = building.input_set(core)?;
@@ -1008,7 +1244,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
                  .take(IN_PLACE_COLORS as usize)
                  .enumerate()
                  .filter_map(|(color, t)| {
-@@ -2542,6 +2542,18 @@ impl RenderCommandEncoder {
+@@ -2542,6 +2612,18 @@ impl RenderCommandEncoder {
                      Some((color as u32, [info]))
                  })
                  .collect();
@@ -1027,7 +1263,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
              let writes: Vec<vk::WriteDescriptorSet> = (infos.iter())
                  .map(|(color, info)| {
                      vk::WriteDescriptorSet::default()
-@@ -2570,7 +2582,10 @@ impl RenderCommandEncoder {
+@@ -2570,7 +2652,10 @@ impl RenderCommandEncoder {
          let core = &*self.core;
          let building = (self.building.as_mut())
              .expect("an encoder holds its command buffer's recording until it ends");
@@ -1039,7 +1275,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
              let barrier = [vk::MemoryBarrier2::default()
                  .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                  .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-@@ -4401,6 +4416,11 @@ impl RenderCommandEncoder {
+@@ -4401,6 +4486,11 @@ impl RenderCommandEncoder {
                  .texture(slot)
                  .is_some_and(|t| t.held_as_words())
          });
@@ -1051,7 +1287,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
          let pipeline = compiled.pipeline(topology, self.raster, words, self.own_inputs())?;
          let shapes = indirect.shapes(
              &self.core,
-@@ -4569,6 +4589,9 @@ impl RenderCommandEncoder {
+@@ -4569,6 +4659,9 @@ impl RenderCommandEncoder {
                      kind: DrawKind::FetchedAttachment,
                  }))
              };
@@ -1061,7 +1297,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
              let Some(target) = (self.pass.colors.get(color as usize)).and_then(Option::as_ref)
              else {
                  return fetched();
-@@ -4576,12 +4599,22 @@ impl RenderCommandEncoder {
+@@ -4576,12 +4669,22 @@ impl RenderCommandEncoder {
              // Without the loop, a colour the pass renders as its own input attachment, which the
              // function reads through that input where its word says so, is read in place: where
              // its image holds the format itself, so the input, an attachment view, reads what the
@@ -1086,6 +1322,33 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
              {
                  found.in_place.colors.push(color);
                  continue;
+@@ -5087,6 +5190,17 @@ impl RenderCommandEncoder {
+         &mut self,
+         record: impl FnOnce(&mut Building, &Core) -> Result<(), Error>,
+     ) -> Result<(), Error> {
++        if self.pass.discard_store {
++            static WARNED: std::sync::atomic::AtomicBool =
++                std::sync::atomic::AtomicBool::new(false);
++            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++                eprintln!("metal2vulkan: WARNING interrupt() on discard_store pass");
++            }
++            debug_assert!(
++                !self.pass.discard_store,
++                "interrupt() called on a render pass with discard_store=true"
++            );
++        }
+         debug_assert!(
+             !self.results.counting(),
+             "no command ends the rendering while a visibility result's query counts the draws"
+@@ -5673,7 +5787,7 @@ fn later_store(action: StoreAction, target: Option<&Target>) -> Result<(), Error
+     let Some(target) = target else {
+         return Ok(());
+     };
+-    ops(LoadAction::Load, action)?;
++    ops(LoadAction::Load, action, false)?;
+     match (resolving(action, true)?, target.resolve.is_some()) {
+         (true, false) if action != StoreAction::Unknown => {
+             Err(Error::Refused(Refusal::ResolveTexture))
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
 index 6613f2ea0c326f154f0f0bd81895e1574b968384..a1d976fd632f39ca4627c6264f8a209584b80384 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
@@ -1483,6 +1746,31 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 87dc227146084ffa721fc66d4f07cc3834836004..884b55d2e9b7be88606d0fa14dc43d04fea3ea39 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -59,12 +59,18 @@ fn load_actions_are_one_to_one_and_plain_store_actions_store() {
+             ),
+         ] {
+             assert!(
+-                ops(load, store).ok() == Some((op, store_op)),
++                ops(load, store, false).ok() == Some((op, store_op)),
+                 "{load:?} {store:?}"
+             );
+         }
+     }
+-    match ops(LoadAction::Load, StoreAction::CustomSampleDepthStore) {
++    assert!(ops(LoadAction::DontCare, StoreAction::DontCare, true).ok()
++        == Some((vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE)));
++    assert!(ops(LoadAction::Load, StoreAction::MultisampleResolve, true).ok()
++        == Some((vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::DONT_CARE)));
++    assert!(ops(LoadAction::Load, StoreAction::Store, true).ok()
++        == Some((vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE)));
++    match ops(LoadAction::Load, StoreAction::CustomSampleDepthStore, false) {
+         Err(Error::Unsupported(Gap::RenderPass { kind })) => {
+             assert_eq!(kind, RenderPassKind::StoreAction)
+         }
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 index ac68cedef78b5f742e736ac7cd9c45f142593259..358c9a4514eb839ebf90c32297a83b2046d4f678 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
@@ -1527,10 +1815,23 @@ index ac68cedef78b5f742e736ac7cd9c45f142593259..358c9a4514eb839ebf90c32297a83b20
  fn second_planes_are_colours_past_metal_s() {
      let ([colors, _, depth_stencil], _) =
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d7075cab49a 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..1bc30d6dbf4684730dddb00eae5c4ea0a7768a75 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2798,6 +2798,11 @@ struct Plan {
+@@ -229,6 +229,12 @@ pub struct Texture {
+     device: Device,
+ }
+ 
++impl Texture {
++    pub(crate) fn placement(&self) -> Option<&Arc<crate::alias::Placement>> {
++        self.inner.placement()
++    }
++}
++
+ /// The texture itself: what a handle, a command buffer that uses it and a view of it hold.
+ pub(crate) struct TextureInner {
+     core: Arc<Core>,
+@@ -2798,6 +2804,11 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -1542,7 +1843,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
  }
  
  impl Plan {
-@@ -2880,6 +2885,8 @@ impl Plan {
+@@ -2880,6 +2891,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1551,7 +1852,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -2896,6 +2903,8 @@ impl Plan {
+@@ -2896,6 +2909,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1560,7 +1861,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..self.unextended()
          }
      }
-@@ -2912,6 +2921,7 @@ impl Plan {
+@@ -2912,6 +2927,7 @@ impl Plan {
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
          let looped = render && self.plane_loop;
@@ -1568,7 +1869,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          let sampled = self.read || looped;
          let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
          if sampled {
-@@ -2923,6 +2933,9 @@ impl Plan {
+@@ -2923,6 +2939,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -1578,7 +1879,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          Plan {
              format,
              usage,
-@@ -2931,10 +2944,11 @@ impl Plan {
+@@ -2931,10 +2950,11 @@ impl Plan {
              storage: false,
              twin: None,
              storage_reads: false,
@@ -1594,7 +1895,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              },
              extended: false,
              attachment_word: None,
-@@ -2949,6 +2963,8 @@ impl Plan {
+@@ -2949,6 +2969,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1603,7 +1904,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..*self
          }
      }
-@@ -3882,6 +3898,23 @@ fn planned(
+@@ -3882,6 +3904,23 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -1627,7 +1928,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-@@ -4171,6 +4204,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4210,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -1662,6 +1963,117 @@ index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..61d752ad83a19ae20f8b30df5b98e22a
          core.counters.calibrated(host_time().saturating_sub(began));
          let (values, _) = read.ok()?;
          let host = host_nanos(values[1])?;
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_005.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_005.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_012.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_012.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_020.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_020.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_024.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_024.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_042.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_042.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_047.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_047.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_053.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_053.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_055.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_055.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_057.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_057.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_058.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_058.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_060.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_060.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_062.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_062.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_063.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_063.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_004.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_004.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_006.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_006.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_007.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_007.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_009.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_009.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_012.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_012.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_014.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_014.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_016.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_016.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_017.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_017.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_027.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_027.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_028.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_028.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_029.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_029.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_031.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_031.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_034.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_034.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_039.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_039.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_040.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_040.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_044.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_044.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_047.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_047.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_048.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_048.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_049.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_049.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_051.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_051.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_052.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_052.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_054.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_054.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_060.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_060.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_062.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_062.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
 index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..19d8250858adcc0767c076e9576f4fbdc698d9bb 100644
 --- a/crates/metal2vulkan-validation/profiles/runtime-floor.json

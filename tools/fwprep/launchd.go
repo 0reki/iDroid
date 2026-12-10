@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v6\n"
+const launchdPruneVersion = "p1-2-v7\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -120,7 +120,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.visualintelligenced",
 	"com.apple.spotlightknowledged",
 	"com.apple.spotlightknowledged.updater",
-	"com.apple.parsecd",
 	"com.apple.triald",
 	"com.apple.fitcore",
 	"com.apple.fitcore.session",
@@ -154,29 +153,15 @@ var launchdDisabledLabels = []string{
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
-	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
-	"com.apple.cloudd",
+	// Non-essential Store/Wallet/Finance/GameCenter background daemons; core Apple ID,
+	// Store, Push, and iCloud daemons (appstored, itunesstored, amsaccountsd, akd,
+	// appleaccountd, apsd, cloudd, mobileassetd, etc.) are left on-demand (MachServices
+	// preserved without RunAtLoad/KeepAlive) so first-party apps can attempt network calls.
 	"com.apple.icloudmailagent",
-	"com.apple.apsd",
-	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
-	"com.apple.appleaccountd",
-	"com.apple.appleidsetupd",
-	"com.apple.akd",
-	"com.apple.cdpd",
-	"com.apple.ind",
-	"com.apple.followupd",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
 	"com.apple.adid",
-	"com.apple.amsengagementd",
-	"com.apple.amsaccountsd",
-	"com.apple.appstored",
-	"com.apple.itunesstored",
-	"com.apple.bookassetd",
-	"com.apple.jetpackassetd",
-	"com.apple.watchlistd",
-	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
 	"com.apple.passd",
@@ -184,10 +169,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Location / Routine / Find My / Maps Push / Health.
+	// Location / Routine / Find My / Health.
 	"com.apple.locationd",
 	"com.apple.routined",
-	"com.apple.Maps.mapspushd",
 	"com.apple.findmy.findmylocated",
 	"com.apple.icloud.findmydeviced",
 	"com.apple.icloud.searchpartyd",
@@ -216,7 +200,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -224,8 +207,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ctkd",
 	"com.apple.remoted",
 	"com.apple.centaurid",
-	"com.apple.networkserviceproxy",
-	"com.apple.symptomsd",
 	"com.apple.pfd",
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
@@ -233,7 +214,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.photoanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
 	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
@@ -269,6 +249,30 @@ var launchdReenabledLabels = []string{
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.assistantd",
+	// Un-blocked to run on-demand (MachServices kept, RunAtLoad/KeepAlive stripped):
+	"com.apple.cloudd",
+	"com.apple.apsd",
+	"com.apple.syncdefaultsd",
+	"com.apple.appleaccountd",
+	"com.apple.appleidsetupd",
+	"com.apple.akd",
+	"com.apple.cdpd",
+	"com.apple.ind",
+	"com.apple.followupd",
+	"com.apple.amsengagementd",
+	"com.apple.amsaccountsd",
+	"com.apple.appstored",
+	"com.apple.itunesstored",
+	"com.apple.bookassetd",
+	"com.apple.jetpackassetd",
+	"com.apple.watchlistd",
+	"com.apple.videosubscriptionsd",
+	"com.apple.Maps.mapspushd",
+	"com.apple.mobileassetd",
+	"com.apple.networkserviceproxy",
+	"com.apple.symptomsd",
+	"com.apple.parsecd",
+	"com.apple.chronod",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -515,5 +519,8 @@ func jobCmd(args []string) error {
 	if err := pruneLaunchdCache(*root); err != nil {
 		return err
 	}
-	return ensureOwnJobs(*root)
+	if err := ensureOwnJobs(*root); err != nil {
+		return err
+	}
+	return disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"))
 }

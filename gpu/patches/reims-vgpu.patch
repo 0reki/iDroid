@@ -927,6 +927,32 @@ index b0bc39fd0988df5ea253009b68446ca3565034a8..394cc17b1f97016c4bf42ddf1bacef55
  pub const ZERO_REGION_END: usize = 0x1_0000;
  
  /// Where the zero region ends on Windows: 64 KiB, which Win64 leaves unmapped in every process.
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+index 51040331b5b90d2d9d25763ba675134b225a08e0..bc847cf61d15850703965d8f0d24dc5752c711d1 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+@@ -82,4 +82,6 @@ pub trait RenderPassDescriptor<P: Platform>: Handle {
+     fn depth_attachment_state(&self) -> AttachmentState;
+     /// The stencil attachment's load and store actions as Metal reads them (zeros for nil).
+     fn stencil_attachment_state(&self) -> AttachmentState;
++    /// Hint that this pass will not interrupt mid-pass, plus textures bound for reads.
++    fn set_discard_store(&self, _discard: bool, _pre_read_textures: &[&P::Texture]) {}
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 0bded5a6e9b5c05c88a9305b845dd87dbc1c0bca..cd13725ddad47162da9fa3e5341c93bc663419f6 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -617,6 +617,10 @@ pub trait RenderPipeline: Handle {
+     /// sel: gpuResourceID
+     /// `MTLResourceID._impl` (runtime `{MTLResourceID=Q}`).
+     fn gpu_resource_id(&self) -> u64;
++    /// Whether draws with this pipeline may trigger a mid-pass rendering interrupt.
++    fn may_interrupt_pass(&self) -> bool {
++        false
++    }
+     /// sel: imageblockMemoryLengthForDimensions:
+     fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64>;
+     /// sel: imageblockSampleLength
 diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
 index 7692dee3a8a889b0844883e8306f23166f9e325d..9813a48e6c39ae96e9bec8b5d9b74f13d9b93e25 100644
 --- a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
@@ -1806,6 +1832,55 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn imports_whose_dma_buf_and_pointer_rt_refuses_count_so_on_vulkan() {
          use crate::core::num::ToUsize as _;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 0f92fda5a33c801faf7d563863bb2de4a76e3006..543247dfac43c78862fe5fb4632aeb63ab32566e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -410,6 +410,8 @@ struct Pass {
+     visibility_result_buffer: Option<RtObj<RtBuffer>>,
+     /// `MTLVisibilityResultType`, Metal's raw value.
+     visibility_result_type: u64,
++    discard_store: bool,
++    pre_read_textures: Vec<rt::Texture>,
+ }
+ 
+ impl Default for Pass {
+@@ -436,6 +438,8 @@ impl Default for Pass {
+             default_raster_sample_count: 0,
+             visibility_result_buffer: None,
+             visibility_result_type: VISIBILITY_RESET,
++            discard_store: false,
++            pre_read_textures: Vec::new(),
+         }
+     }
+ }
+@@ -526,6 +530,10 @@ impl PassFields {
+             VISIBILITY_ACCUMULATE => rt::VisibilityResultType::Accumulate,
+             raw => return Err(format!("the visibility result type {raw}")),
+         };
++        out.discard_store = pass.discard_store;
++        if pass.discard_store && !pass.pre_read_textures.is_empty() {
++            out.pre_read_textures = pass.pre_read_textures.clone();
++        }
+         Ok(out)
+     }
+ 
+@@ -781,6 +789,15 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+     fn stencil_attachment_state(&self) -> AttachmentState {
+         self.lock().stencil.state()
+     }
++
++    fn set_discard_store(&self, discard: bool, pre_read_textures: &[&RtObj<RtTexture>]) {
++        let mut pass = self.lock();
++        pass.discard_store = discard;
++        pass.pre_read_textures.clear();
++        if discard {
++            pass.pre_read_textures.extend(pre_read_textures.iter().map(|t| t.rt().clone()));
++        }
++    }
+ }
+ 
+ /// `MTLRasterizationRateMapDescriptor`, unbuilt ([`Unbuilt::RateMap`]): no layer exists to set
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7ff4fde4e6 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
@@ -1819,6 +1894,21 @@ index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7f
      crate::os::learn_dma_buf_granule(device.dma_buf_granule());
      let present_fences =
          fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index df0cd48f8f85b1850c40ee9c0bd6e5496b201435..4556420d40a887e0a6c97820f78ace815c8119d4 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -536,6 +536,10 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+         crate::recorder::plain_resource_id(self, || 0)
+     }
+ 
++    fn may_interrupt_pass(&self) -> bool {
++        self.rt().may_interrupt_pass()
++    }
++
+     /// rt's answer; 0 where rt refuses it, counted (`rt_refused_imageblock`).
+     fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64> {
+         let asked = dimensions(imageblock_dimensions);
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
 index c6f580b38d4c59dc0276d7805a0e8ccd854a147f..50ee1e64a812894fdd8c619f484e8c773c6dc34e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
@@ -2754,7 +2844,7 @@ index 460a0aca8ea4e63df687d256f2da91ae5a4093ab..ebd8d332931d4366ad3a124516f5d06d
          assert_eq!(declines("A", Some(ARM), &stream(8, 1, 1920, 1080)), None);
          assert_eq!(declines("A", Some(ARM), &stream(10, 1, 8192, 4352)), None);
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae630213a17fcfd 100644
+index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..09759b770e623fdbe8adabe7b69a891869655a8b 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 @@ -2000,6 +2000,19 @@ impl<P: Platform> GraphicsDecoder<P> {
@@ -2813,6 +2903,279 @@ index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae63021
          // A decode alone over device caches may post its completion at its decode.
          let ahead = (ahead_at_decode(&take))
              .filter(|_| uses.is_some() && self.sinks.ahead.is_some())
+@@ -4409,7 +4429,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             RGFX_OP_ENCODER_BEGIN_RENDER => {
+                 already_open(encoder, "ENCODER_BEGIN_RENDER")?;
+                 self.laid_blit.set(false);
+-                let built = self.build_render_pass(body, |count| {
++                let built = self.build_render_pass_with_rest(body, rest, |count| {
+                     cb.device()
+                         .is_some_and(|d| makes_sample_count(&d.caps(), count))
+                 });
+@@ -4554,14 +4574,143 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// hold faults through the resolution API; and so do sample positions Metal does not take
+     /// ([`sample_positions_taken`]), of which `makes` answers whether the device makes textures
+     /// of their count, and so does a visibility result type Metal does not define.
++    fn prescan_render_pass(
++        &self,
++        mut ops: &[u8],
++        has_visibility: bool,
++    ) -> ([Option<u64>; 8], Option<u64>, Option<u64>, bool, Vec<u64>) {
++        use reims_vgpu_graphics::ops::render::*;
++        use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
++        let mut color_store: [Option<u64>; 8] = [None; 8];
++        let mut depth_store: Option<u64> = None;
++        let mut stencil_store: Option<u64> = None;
++        let mut can_discard = !has_visibility;
++        let mut saw_end = false;
++        let mut read_tex_ids: Vec<u64> = Vec::new();
++        let mut push_tex = |id: u64| {
++            if id != 0 && !read_tex_ids.contains(&id) {
++                read_tex_ids.push(id);
++            }
++        };
++        while let Some((tag, op_body, len)) = next_op(ops) {
++            ops = &ops[len..];
++            if tag == RGFX_OP_ENCODER_END {
++                saw_end = true;
++                break;
++            }
++            match tag {
++                RGFX_OP_RENDER_SET_COLOR_STORE_ACTION => {
++                    if let Ok((m, _)) = RgfxOpSetColorStoreAction::read_from_prefix(op_body) {
++                        if (m.color_attachment_index as usize) < color_store.len() {
++                            color_store[m.color_attachment_index as usize] = Some(m.store_action);
++                        } else {
++                            can_discard = false;
++                        }
++                    } else {
++                        can_discard = false;
++                    }
++                }
++                RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION => {
++                    if let Ok((m, _)) = RgfxOpSetDepthStoreAction::read_from_prefix(op_body) {
++                        depth_store = Some(m.store_action);
++                    } else {
++                        can_discard = false;
++                    }
++                }
++                RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION => {
++                    if let Ok((m, _)) = RgfxOpSetStencilStoreAction::read_from_prefix(op_body) {
++                        stencil_store = Some(m.store_action);
++                    } else {
++                        can_discard = false;
++                    }
++                }
++                RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE => {
++                    if let Ok((m, _)) = RgfxOpSetFragmentTexture::read_from_prefix(op_body) {
++                        push_tex(m.texture_obj_id);
++                    } else {
++                        can_discard = false;
++                    }
++                }
++                RGFX_OP_RENDER_SET_VERTEX_TEXTURES
++                | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES
++                | RGFX_OP_RENDER_SET_TILE_TEXTURES
++                | RGFX_OP_RENDER_SET_OBJECT_TEXTURES
++                | RGFX_OP_RENDER_SET_MESH_TEXTURES => {
++                    let hdr_len = size_of::<RgfxOpSetFragmentTextures>();
++                    if let Some(tail) = op_body.get(hdr_len..) {
++                        let elem = size_of::<RgfxTextureBinding>();
++                        for chunk in tail.chunks_exact(elem) {
++                            if let Ok(b) = RgfxTextureBinding::read_from_bytes(chunk) {
++                                push_tex(b.texture_obj_id);
++                            }
++                        }
++                    } else {
++                        can_discard = false;
++                    }
++                }
++                RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE => {
++                    if let Ok((m, _)) = RgfxOpSetRenderPipelineState::read_from_prefix(op_body) {
++                        match self.get_render_pipeline(m.pipeline_obj_id) {
++                            Ok(Some(p)) => {
++                                if p.may_interrupt_pass() {
++                                    can_discard = false;
++                                }
++                            }
++                            _ => {
++                                can_discard = false;
++                            }
++                        }
++                    } else {
++                        can_discard = false;
++                    }
++                }
++                RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE
++                | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
++                | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
++                | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
++                | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
++                | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX
++                | RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE
++                | RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE
++                | RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE
++                | RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE
++                | RGFX_OP_RENDER_USE_HEAPS
++                | RGFX_OP_RENDER_USE_HEAPS_STAGES
++                | RGFX_OP_RENDER_USE_RESOURCES
++                | RGFX_OP_RENDER_USE_RESOURCES_STAGES => {
++                    can_discard = false;
++                }
++                _ => {}
++            }
++        }
++        if !saw_end {
++            can_discard = false;
++        }
++        (color_store, depth_store, stencil_store, can_discard, read_tex_ids)
++    }
++
++    #[cfg(test)]
+     fn build_render_pass(
+         &self,
+         body: &[u8],
+         makes: impl Fn(u32) -> bool,
++    ) -> RaiseResult<(P::RenderPassDescriptor, render::PassFacts)> {
++        self.build_render_pass_with_rest(body, &[], makes)
++    }
++
++    fn build_render_pass_with_rest(
++        &self,
++        body: &[u8],
++        rest: &[u8],
++        makes: impl Fn(u32) -> bool,
+     ) -> RaiseResult<(P::RenderPassDescriptor, render::PassFacts)> {
+         let (desc, _) = RgfxRenderPassDesc::read_from_prefix(body).map_err(|_| {
+             op_fault("ENCODER_BEGIN_RENDER: body too short for the pass descriptor")
+         })?;
++        let (late_color_store, late_depth_store, late_stencil_store, mut can_discard, read_tex_ids) =
++            self.prescan_render_pass(rest, desc.flags & RGFX_PASS_FLAG_VISIBILITY_RESULT != 0);
++        let mut att_ids: Vec<u64> = Vec::new();
++        let mut has_discardable = false;
+         let pass = self.platform.new_render_pass_descriptor();
+ 
+         let mut set = PassSet::default();
+@@ -4604,6 +4753,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     attached.colour(self.video_plane(a.resolve_texture_obj_id), true);
+                 }
+             }
++            att_ids.push(a.texture_obj_id);
++            if a.resolve_texture_obj_id != 0 {
++                att_ids.push(a.resolve_texture_obj_id);
++            }
++            let mut eff_store = a.store_action as u64;
++            if can_discard && eff_store == 4 {
++                if let Some(sa) = late_color_store.get(i).copied().flatten() {
++                    if sa == 0 || (sa == 2 && resolve.is_some()) {
++                        eff_store = sa;
++                    }
++                }
++            }
++            if eff_store == 0 || (eff_store == 2 && resolve.is_some()) {
++                has_discardable = true;
++            }
+             let aset = ColorAttachmentSet {
+                 texture: Some(Some(tex)),
+                 resolve_texture: resolve.map(Some),
+@@ -4614,7 +4778,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 resolve_slice: resolve.as_ref().map(|_| a.resolve_slice as u64),
+                 resolve_depth_plane: resolve.as_ref().map(|_| a.resolve_depth_plane as u64),
+                 load_action: Some(a.load_action as u64),
+-                store_action: Some(a.store_action as u64),
++                store_action: Some(eff_store),
+                 store_action_options: Some(a.store_action_options as u64),
+                 clear_color: Some(clear_color(a.clear_color_bits)),
+             };
+@@ -4692,6 +4856,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+             self.texture_written(d.texture_obj_id);
+             self.texture_written(d.resolve_texture_obj_id);
+             attached.depth_or_stencil(self.video_plane(d.resolve_texture_obj_id));
++            att_ids.push(d.texture_obj_id);
++            if d.resolve_texture_obj_id != 0 {
++                att_ids.push(d.resolve_texture_obj_id);
++            }
++            let mut eff_store = d.store_action as u64;
++            if can_discard && eff_store == 4 {
++                if let Some(sa) = late_depth_store {
++                    if sa == 0 || (sa == 2 && resolve.is_some()) {
++                        eff_store = sa;
++                    }
++                }
++            }
++            if eff_store == 0 || (eff_store == 2 && resolve.is_some()) {
++                has_discardable = true;
++            }
+             let dset = DepthAttachmentSet {
+                 texture: Some(Some(tex)),
+                 resolve_texture: resolve.map(Some),
+@@ -4702,7 +4881,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 resolve_slice: resolve.as_ref().map(|_| d.resolve_slice as u64),
+                 resolve_depth_plane: resolve.as_ref().map(|_| d.resolve_depth_plane as u64),
+                 load_action: Some(d.load_action as u64),
+-                store_action: Some(d.store_action as u64),
++                store_action: Some(eff_store),
+                 store_action_options: Some(d.store_action_options as u64),
+                 clear_depth: Some(f64::from_bits(d.clear_depth_bits)),
+                 depth_resolve_filter: Some(d.depth_resolve_filter as u64),
+@@ -4717,6 +4896,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+             self.texture_written(s.texture_obj_id);
+             self.texture_written(s.resolve_texture_obj_id);
+             attached.depth_or_stencil(self.video_plane(s.resolve_texture_obj_id));
++            att_ids.push(s.texture_obj_id);
++            if s.resolve_texture_obj_id != 0 {
++                att_ids.push(s.resolve_texture_obj_id);
++            }
++            let mut eff_store = s.store_action as u64;
++            if can_discard && eff_store == 4 {
++                if let Some(sa) = late_stencil_store {
++                    if sa == 0 || (sa == 2 && resolve.is_some()) {
++                        eff_store = sa;
++                    }
++                }
++            }
++            if eff_store == 0 || (eff_store == 2 && resolve.is_some()) {
++                has_discardable = true;
++            }
+             let sset = StencilAttachmentSet {
+                 texture: Some(Some(tex)),
+                 resolve_texture: resolve.map(Some),
+@@ -4727,7 +4921,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 resolve_slice: resolve.as_ref().map(|_| s.resolve_slice as u64),
+                 resolve_depth_plane: resolve.as_ref().map(|_| s.resolve_depth_plane as u64),
+                 load_action: Some(s.load_action as u64),
+-                store_action: Some(s.store_action as u64),
++                store_action: Some(eff_store),
+                 store_action_options: Some(s.store_action_options as u64),
+                 clear_stencil: Some(s.clear_stencil),
+                 stencil_resolve_filter: Some(s.stencil_resolve_filter as u64),
+@@ -4735,6 +4929,26 @@ impl<P: Platform> GraphicsDecoder<P> {
+             pass.set_stencil_attachment(&sset);
+         }
+ 
++        if can_discard && has_discardable {
++            if read_tex_ids.iter().any(|id| att_ids.contains(id)) {
++                can_discard = false;
++            }
++        }
++        if can_discard && has_discardable {
++            let mut pre_reads: Vec<&P::Texture> = Vec::with_capacity(read_tex_ids.len());
++            for tid in read_tex_ids {
++                match self.get_texture(tid) {
++                    Ok(Some(t)) => pre_reads.push(t),
++                    _ => {
++                        can_discard = false;
++                        break;
++                    }
++                }
++            }
++            if can_discard {
++                pass.set_discard_store(true, &pre_reads);
++            }
++        }
+         reims_vgpu_vulkan::rt_platform::diag::plane_pass(&attached);
+         Ok((pass, facts))
+     }
 diff --git a/crates/reims-vgpu/src/graphics/decode/draw_cost.rs b/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
 index 9a668c16ba3d240809253ef82e3c8db107a5925d..22ff6f44edf179cda9c1533c6eb4b6fc566bb531 100644
 --- a/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
@@ -3491,7 +3854,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  #import "RgfxUnsupported.h"
  #import "RgfxUploads.h"
  
-@@ -1939,6 +1940,9 @@ @implementation RgfxCmdBuffer {
+@@ -1939,6 +1940,9 @@ enum RgfxStage : unsigned {
  	// names leaves the host before it runs, as Metal's buffer with retained references keeps what
  	// it encodes.
  	RgfxKept _kept;
@@ -3501,7 +3864,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	// The IOSurface copies this buffer writes, written back to their surfaces' pages
  	// when it completes (RgfxIOSurface.h).
  	std::vector<std::shared_ptr<void>> _surfaceWrites;
-@@ -2145,6 +2149,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2145,6 +2149,7 @@ enum RgfxStage : unsigned {
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3509,7 +3872,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2281,6 +2286,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+@@ -2281,6 +2286,7 @@ enum RgfxStage : unsigned {
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3517,7 +3880,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2344,6 +2350,14 @@ - (void)commit
+@@ -2344,6 +2350,14 @@ enum RgfxStage : unsigned {
  	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
  	// held first (RgfxSerializer::postHeldCreates, publishVia).
  	std::atomic_thread_fence(std::memory_order_acquire);
@@ -3619,7 +3982,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  
  #include <cstdio>
  #include <mutex>
-@@ -120,6 +122,38 @@ void noteNil(const char *creator, const char *cause, const std::string &asked)
+@@ -120,6 +122,38 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  
  } // namespace
  
@@ -3658,7 +4021,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  @implementation RgfxMetalDevice (Resources)
  
  // --- buffers -----------------------------------------------------------------
-@@ -297,6 +331,11 @@ @implementation RgfxMetalDevice (Resources)
+@@ -297,6 +331,11 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  {
  	// A diagnostic of an ask for protection options; the make answers as without them.
  	rgfxNoteProtectionAsk(RgfxProtectionMake::surfaceTexture, descriptor);
@@ -3670,7 +4033,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  	// Where Metal ends the process, so does the bundle, sending nothing; else over this
  	// process's copy of the plane in the device region, synced with the surface's pages
  	// (RgfxIOSurface.h).
-@@ -394,6 +433,61 @@ @implementation RgfxMetalDevice (Resources)
+@@ -394,6 +433,61 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  	                                bytesPerRow:bytesPerRow];
  }
  
@@ -3736,7 +4099,7 @@ diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDev
 index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808da060e23e 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2160,7 +2160,11 @@ - (BOOL)supportsPlacementSparse
+@@ -2160,7 +2160,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
  {
  	// By raw value: the blob lists every family of the host's SDK and -1009, the device-info
@@ -3749,7 +4112,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
  }
  
-@@ -2175,6 +2179,9 @@ - (BOOL)rgfxAppleRules
+@@ -2175,6 +2179,9 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  
  - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
  {
@@ -3759,7 +4122,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFeatureSet(static_cast<uint64_t>(featureSet));
  }
  
-@@ -2736,13 +2743,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
+@@ -2736,13 +2743,14 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  	return nil;
  }
  

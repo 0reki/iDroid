@@ -28,13 +28,13 @@ int main(void) {
   dispatch_main();
 }
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
+static void add_record(xpc_object_t results, const char* name, int type, const void* addr, size_t addr_len) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_uint64(rr, "flags", 2);
   xpc_dictionary_set_uint64(rr, "rclass", 1);
   xpc_dictionary_set_uint64(rr, "interface_index", 0);
   xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
-  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
+  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? addr_len : 0);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
   xpc_dictionary_set_uint64(rr, "rprotocol", 1);
@@ -79,11 +79,17 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) ||
         len < 4 || !addresses[0])
       len = 0;
+    uint8_t addresses6[16][16] = {{0}};
+    size_t len6 = sizeof addresses6;
+    if (sysctlbyname("net.idroid.resolve6", addresses6, &len6, (void*)q.host, q.host_len) ||
+        len6 < 16)
+      len6 = 0;
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    if (q.want_svcb) add_record(results, q.name, 65, NULL, 0);
+    if (!len6) add_record(results, q.name, 28, NULL, 0);
+    for (size_t i = 0; i < len6 / 16; ++i) add_record(results, q.name, 28, addresses6[i], 16);
+    if (!len) add_record(results, q.name, 1, NULL, 0);
+    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i], 4);
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);
